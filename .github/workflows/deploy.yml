@@ -1,0 +1,137 @@
+name: Deploy backoffice-api to VPS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backoffice-api-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Test, Build & Deploy backoffice-api
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout backoffice-api
+        uses: actions/checkout@v4
+        with:
+          path: backoffice-api
+
+      - name: Checkout crm-core
+        uses: actions/checkout@v4
+        with:
+          repository: petethe04855/crm-core
+          token: ${{ secrets.CRM_CORE_READ_TOKEN || github.token }}
+          path: crm-core
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'backoffice-api/go.mod'
+          cache-dependency-path: |
+            crm-core/go.sum
+            backoffice-api/go.sum
+
+      - name: Test crm-core & backoffice-api
+        run: |
+          (cd crm-core && go test -count=1 ./...)
+          (cd backoffice-api && go vet ./... && go test -count=1 ./...)
+
+      - name: Configure SSH
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+        run: |
+          set -eu
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_ed25519 ~/.ssh/known_hosts
+          ssh-keygen -y -P '' -f ~/.ssh/id_ed25519 >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f ~/.ssh/known_hosts >/dev/null
+
+      - name: Build & transfer Docker image
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+        run: |
+          set -euo pipefail
+          docker build -f backoffice-api/Dockerfile -t "backoffice-api:$GITHUB_SHA" .
+          docker save "backoffice-api:$GITHUB_SHA" | ssh -p "$VPS_PORT" -o StrictHostKeyChecking=yes "$VPS_USER@$VPS_HOST" docker load
+
+      - name: Deploy & health check
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+          ENV_FILE: ${{ vars.BACKOFFICE_API_ENV_FILE || '/opt/crm/env/backoffice-api.env' }}
+          UPLOAD_DIR: ${{ vars.BACKOFFICE_UPLOAD_DIR || '/opt/crm/uploads' }}
+        run: |
+          ssh -p "$VPS_PORT" -o StrictHostKeyChecking=yes "$VPS_USER@$VPS_HOST" bash -s -- "$GITHUB_SHA" "$ENV_FILE" "$UPLOAD_DIR" <<'SCRIPT'
+          set -euo pipefail
+          sha="$1"; env_file="$2"; upload_dir="$3"
+          name="backoffice-api"
+          [ -f "$env_file" ] || { echo "Missing env file: $env_file" >&2; exit 1; }
+          mkdir -p "$upload_dir"
+          docker network inspect erp-network >/dev/null 2>&1 || docker network create erp-network >/dev/null
+
+          had_prev=0
+          if docker inspect "${name}-previous" >/dev/null 2>&1; then docker rm -f "${name}-previous" >/dev/null; fi
+          if docker inspect "$name" >/dev/null 2>&1; then
+            docker stop "$name" >/dev/null
+            docker rename "$name" "${name}-previous"
+            had_prev=1
+          fi
+
+          if docker run -d --name "$name" --network erp-network --restart unless-stopped \
+            --env-file "$env_file" -v "$upload_dir:/app/uploads" \
+            -p 127.0.0.1:8090:8090 "${name}:${sha}" >/dev/null; then
+            for i in $(seq 1 30); do
+              if curl -fsS --max-time 5 http://127.0.0.1:8090/api/v1/health >/dev/null; then
+                [ "$had_prev" = 1 ] && docker rm "${name}-previous" >/dev/null
+                echo "backoffice-api health check passed."
+                exit 0
+              fi
+              sleep 2
+            done
+          fi
+
+          echo "backoffice-api deploy failed; rolling back." >&2
+          docker logs --tail 40 "$name" 2>/dev/null || true
+          docker rm -f "$name" >/dev/null 2>&1 || true
+          if [ "$had_prev" = 1 ]; then docker rename "${name}-previous" "$name"; docker start "$name" >/dev/null; fi
+          exit 1
+          SCRIPT
+
+      - name: Notify Discord
+        if: always()
+        env:
+          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          JOB_STATUS: ${{ job.status }}
+          BRANCH: ${{ github.ref_name }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ -z "$WEBHOOK_URL" ]; then exit 0; fi
+          python3 - <<'PY'
+          import json, os, urllib.request
+          ok = os.environ["JOB_STATUS"] == "success"
+          title = "🚀 อัป backoffice-api ขึ้น VPS สำเร็จ" if ok else "❌ อัป backoffice-api ขึ้น VPS ไม่สำเร็จ"
+          color = 5763719 if ok else 15158332
+          sha = os.environ["SHA"][:7]
+          msg = (os.environ.get("COMMIT_MSG") or "manual dispatch").splitlines()[0]
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['REPO']}/actions/runs/{os.environ['RUN_ID']}"
+          body = f"**Branch:** {os.environ['BRANCH']}\n**Commit:** `{sha}` — {msg}\n**By:** {os.environ['ACTOR']}\n**Status:** {os.environ['JOB_STATUS']}"
+          payload = json.dumps({"embeds": [{"title": title, "description": body, "color": color, "url": run_url}]}).encode()
+          req = urllib.request.Request(os.environ["WEBHOOK_URL"], data=payload, headers={"Content-Type": "application/json", "User-Agent": "github-actions"}, method="POST")
+          urllib.request.urlopen(req, timeout=15)
+          PY
